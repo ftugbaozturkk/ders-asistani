@@ -101,7 +101,14 @@ VERIFY_PROMPT = """Yalnızca aşağıdaki metne bakarak soruyu en kısa haliyle 
 Soruda sorulan ilişkinin yönünü dikkatle izle. "A yerine B getirildi" ifadesinde
 değiştirilen A, onun yerine gelen B'dir; bunları birbirinin cevabı sayma.
 Soru, kaynakta açıkça yazan bilgi türünü ve rolünü doğru hedeflemiyorsa "yok" yaz.
+Soru "ne için", "hangi amaçla" veya "neden" diye soruyorsa kaynakta
+açıkça belirtilen amacı ya da nedeni döndür. Kaynak yalnızca yapılacak
+işleri veya belirlenecek değerleri sıralıyorsa "yok" yaz.
 
+Örnek:
+Metin: Deney sayısı, çalışma süresi ve tekrar sayısı belirlenmelidir.
+Soru: Deneyin tekrarlanma sayısı ne için belirlenmelidir?
+Cevap: yok
 METİN: {sentence}
 SORU: {question}"""
 
@@ -179,6 +186,11 @@ def _causal_option_group(text: str) -> str:
 def _answer_family(text: str) -> str | None:
     """Reject distractors from a clearly different subject or answer class."""
     t = norm(text)
+    if re.fullmatch(
+        r"(?:deterministik|stokastik)(?:tir|dir)?(?: sistem| model)?",
+        t.strip(" .!?"),
+    ):
+        return "simulation_model_type"
     if t.strip() in {"kahraman", "gazi", "şanlı", "sanlı", "sanli"}:
         return "city_title"
     if re.search(r"\b(?:şehirlere unvan|sehir|maraş|maras|antep|urfa)\b", t) \
@@ -218,8 +230,15 @@ def _answer_family(text: str) -> str | None:
         return "political_event_or_body"
     return None
 
-
+def _is_context_dependent(text: str) -> bool:
+    return norm(text).strip(" .!?") in {
+        "bu özellik",
+        "bu durum",
+        "bu yöntem",
+        "bu sonuç",
+    }
 def _distractors(fact: dict, pool: list[str], rng: random.Random, k: int = 3) -> list[str] | None:
+
     answer, kind = fact["cevap"], fact["tur"]
     a, context = norm(answer), norm(fact["baglam"])
     if fact["kind"] == "causal":
@@ -232,13 +251,25 @@ def _distractors(fact: dict, pool: list[str], rng: random.Random, k: int = 3) ->
         candidates = fact.get("havuz") or pool
 
     def usable(d: str) -> bool:
+        if re.fullmatch(
+            r"(?:https?://)?(?:[a-z0-9-]+\.)+[a-z]{2,}(?:[/:?#]\S*)?",
+            d.strip(),
+            flags=re.IGNORECASE,
+        ):
+            return False
+        if _is_context_dependent(d):
+         return False
         nd = norm(d)
         # Capitalization alone marks all of these as "proper terms"; keep
         # actual people out of concept/role/label questions.
         if _likely_person_name(d) != _likely_person_name(answer):
             return False
         family_map = fact.get("family_map", {})
-        answer_family = family_map.get(a) or _answer_family(answer + " " + fact["baglam"])
+        answer_family = (
+            _answer_family(answer)
+            or family_map.get(a)
+            or _answer_family(answer + " " + fact["baglam"])
+        )
         distractor_family = family_map.get(nd) or _answer_family(d)
         if fact["kind"] != "causal" and answer_family and answer_family != distractor_family:
             return False
@@ -277,7 +308,7 @@ def _distractors(fact: dict, pool: list[str], rng: random.Random, k: int = 3) ->
             seen.add(norm(d))
     rng.shuffle(chosen)
     chosen = chosen[:k]
-    return chosen if len(chosen) == k else None
+    return chosen if len(chosen) >= 2 else None
 
 
 def _kind(text: str) -> str:
@@ -382,9 +413,10 @@ def _stem_problem(question, fact: dict, source: str | None = None) -> str | None
 def _same_answer(reply, answer: str) -> bool:
     if not isinstance(reply, str):
         return False
-    r = norm(reply)
-    tokens = [t for t in re.findall(r"[a-zçğıöşü0-9]+", norm(answer)) if len(t) >= 2]
-    return bool(tokens) and all(t[:5] in r for t in tokens)
+
+    actual = norm(reply).strip()
+    expected = norm(answer).strip()
+    return bool(expected) and actual == expected
 
 
 def _parse(raw, key: str):
@@ -502,22 +534,35 @@ def _build(
         if len(answer.split()) > 10 or sentence_count > 1 or ";" in answer:
             why["birden çok bilgi"] = why.get("birden çok bilgi", 0) + 1
             return None
+    if _is_context_dependent(fact["cevap"]):
+     return None
     wrong = _distractors(fact, pool, rng)
-    if not wrong:
-        why["şık yetmedi"] = why.get("şık yetmedi", 0) + 1
-        return None
-    options = wrong + [fact["cevap"]]
+    options = (wrong or []) + [fact["cevap"]]
     rng.shuffle(options)
     index = options.index(fact["cevap"])
-    if _length_giveaway(options, index):
+    if wrong and _length_giveaway(options, index):
         return None
     stem = fact["govde"]
     if fact["kind"] in ("kalin", "tanim", "tablo", "causal"):
         stem = _natural_stem(fact, ask, why, exclude_questions=exclude_questions)
         if stem is None:
-            return None
+            fallback = fact["govde"]
+            visible_text = norm(fallback.replace("_____", " "))
+            answer_text = norm(fact["cevap"])
+
+            if (
+                wrong
+                or fact["kind"] not in ("causal", "tanim")
+                or fallback.count("_____") != 1
+                or not answer_text
+                or answer_text in visible_text
+            ):
+                return None
+
+            stem = fallback
     return {
         "soru": stem,
+        "kisa_cevap": not wrong,
         "secenekler": options,
         "dogru_index": index,
         "aciklama": f"Doğru cevap: {fact['cevap']}.",
@@ -681,3 +726,212 @@ def generate_questions(
     # aynı sayfadaki sorular peş peşe gelmesin
     rng.shuffle(questions)
     return questions
+def generate_quiz_candidates(
+    text: str,
+    page: int,
+    count: int = 3,
+    excluded_quotes: set[str] | None = None,
+) -> list[dict]:
+    source = " ".join(text.split())
+    sentences = []
+    for block in text.split("\n\n"):
+        normalized_block = " ".join(block.split())
+        for sentence in re.split(r"(?<=[.!?])\s+", normalized_block):
+            if len(sentence.split()) >= 6 and sentence.endswith("."):
+                sentences.append(sentence)
+    if excluded_quotes:
+           sentences = [
+            sentence for sentence in sentences
+            if norm(sentence) not in excluded_quotes
+        ]
+    if not sentences:
+        return []
+
+    numbered_sentences = "\n".join(
+        f"{index}. {sentence}"
+        for index, sentence in enumerate(sentences, start=1)
+    )
+    fields = {
+        "dogru_cevap": {"type": "string"},
+        "yanlis_siklar": {
+            "type": "array",
+            "items": {"type": "string"},
+            "minItems": 0,
+            "maxItems": 2,
+        },
+            "cumle_no": {"type": "integer", "minimum": 1, "maximum": len(sentences)},
+    }
+    schema = {
+        "type": "object",
+        "properties": {
+            "sorular": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": fields,
+                    "required": list(fields),
+                },
+
+                "maxItems": count,
+            },
+        },
+        "required": ["sorular"],
+    }
+
+    prompt = f"""Aşağıdaki numaralı cümlelerden en fazla {count} quiz adayı seç.
+
+- cumle_no: Seçtiğin cümlenin numarası.
+- dogru_cevap: Seçilen cümlede aynen ve yalnızca bir kez geçen kısa ifade.
+- yanlis_siklar: İki uygun yanlış seçenek bulursan yaz. Bulamazsan [] yaz.
+
+Tek başına anlaşılır cümleler seç. Bölüm başlıklarını kullanma.
+Cevabı gizleyince geriye onu bulmaya yetecek ipucu kalmalı.
+Bir değeri ve neyi temsil ettiğini aynı anda gizleme.
+Yeterli bilgi yoksa daha az aday döndür.
+Cevap olarak tercihen 1-4 sözcüklük bir kavram, özellik veya tek değer seç.
+Cevabı, ekleriyle birlikte seçilen cümleden aynen kopyala.
+Aynı ifade cümlede birden fazla kez geçiyorsa başka bir cevap seç.
+Cevabı gizlediğinde cümlede hangi bilginin istendiği anlaşılmalı.
+Cümlenin ana fiilini ve cevap için gerekli ipuçlarını görünür bırak.
+
+Örnek cümle: Yumuşatma gürültüyü azaltabilir, ancak keskin kenarları da bulanıklaştırabilir.
+Uygun cevap: keskin kenarları
+Bu örneği quizde kullanma. Yalnızca aşağıdaki numaralı cümlelerden seç.
+NUMARALI CÜMLELER
+{numbered_sentences}
+"""
+    result = json.loads(
+        ask_llm(prompt, json_schema=schema, temperature=0.1)
+    )
+    candidates = []
+    source = " ".join(text.split())
+
+    for candidate in result["sorular"]:
+        sentence_number = candidate.get("cumle_no")
+        if type(sentence_number) is not int or not 1 <= sentence_number <= len(sentences):
+            continue
+        quote = sentences[sentence_number - 1]
+        answer = " ".join(candidate["dogru_cevap"].split())
+
+        if not quote or not answer or quote not in source:
+            continue
+        if len(quote.split()) < 6 or not quote.endswith("."):
+            continue
+        pattern = re.compile(
+            rf"(?<!\w){re.escape(answer)}(?!\w)",
+            flags=re.IGNORECASE,
+        )
+        matches = list(pattern.finditer(quote))
+        if len(matches) != 1:
+            continue
+
+        match = matches[0]
+        before = quote[:match.start()]
+        after = quote[match.end():]
+        visible_word_count = len((before + " " + after).split())
+        hidden_word_count = len(match.group(0).split())
+        hidden_text = match.group(0)
+        if re.search(r"\b\d+\s+[^\W\d_]+", hidden_text):
+            continue
+        if visible_word_count < 5 or hidden_word_count >= visible_word_count:
+            continue
+        if not any(char.isalpha() for char in before + after):
+            continue
+
+        candidates.append({
+            **candidate,
+            "kaynak_alinti": quote,
+            "dogru_cevap": match.group(0),
+            "soru": f"{before}_____{after}",
+            "sayfa": page,
+        })
+
+    return candidates
+def validate_quiz_candidate(candidate: dict, source_text: str) -> bool:
+    question = candidate["soru"].strip()
+    answer = candidate["dogru_cevap"].strip()
+    quote = candidate["kaynak_alinti"].strip()
+    options = [answer, *(item.strip() for item in candidate["yanlis_siklar"])]
+
+    if not question.endswith("?") or not quote:
+        return False
+
+    if " ".join(quote.split()) not in " ".join(source_text.split()):
+        return False
+
+    if len(options) != 3 or not all(options):
+        return False
+
+    if len({norm(option) for option in options}) != 3:
+        return False
+    answer_prompt = f"""Soruyu yazıldığı haliyle, yalnızca kaynak alıntısına göre cevapla.
+Soruyu düzeltme, eksik özne veya sözcük ekleme.
+Soru belirsizse veya istenen bilgi kaynakta yoksa cevap alanına "yok" yaz.
+Cevap belliyse yalnızca kısa cevap metnini yaz. Cevabı kaynağın dilinde ver.
+Boşluğa tek bir terim, değer veya kısa ifade koy. İlişkinin iki tarafını
+birlikte gizleme. Örneğin "0 siyahı" ifadesinin tamamı yerine yalnızca
+"0" veya "siyahı" kısmını gizle.
+KAYNAK ALINTISI
+{quote}
+
+SORU
+{question}
+"""
+
+    try:
+        independent_answer = _parse(
+            ask_llm(answer_prompt, json_schema=ANSWER_SCHEMA, temperature=0.0),
+            "cevap",
+        )
+    except RuntimeError:
+        return False
+
+    if not _same_answer(independent_answer, answer):
+        return False
+
+    random.shuffle(options)
+    expected_choice = options.index(answer) + 1
+    numbered_options = "\n".join(
+        f"{index}. {option}" for index, option in enumerate(options, start=1)
+    )
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "secim": {"type": "integer", "enum": [0, 1, 2, 3]},
+        },
+        "required": ["secim"],
+    }
+
+    prompt = f"""Bir quiz sorusunu yalnızca kaynak alıntısına göre denetle.
+
+1. Şıklara bakmadan, soru cümlesinin hangi bilgiyi istediğini belirle.
+2. Soruyu düzeltmeden veya eksik sözcük eklemeden kaynakla cevapla.
+   Bunu yapamıyorsan secim alanına 0 yaz.
+3. Ancak bundan sonra şıklara bak. Bulduğun cevaba yalnızca bir şık
+   uyuyorsa o şıkkın numarasını yaz. Aksi halde 0 yaz.
+
+Örnek kaynak: Bir termometre sıcaklığı ölçer.
+Geçersiz soru: Sıcaklık neyi ölçer?
+Bu soru için secim 0 olmalı. Şıklarda termometre olsa bile soru,
+hangi aracın sıcaklığı ölçtüğünü sormuyor.
+Geçerli soru: Sıcaklığı hangi araç ölçer?
+
+KAYNAK ALINTISI
+{quote}
+
+SORU
+{question}
+
+ŞIKLAR
+{numbered_options}
+"""
+
+    try:
+        result = json.loads(
+            ask_llm(prompt, json_schema=schema, temperature=0.0)
+        )
+    except json.JSONDecodeError:
+        return False
+
+    return isinstance(result, dict) and result.get("secim") == expected_choice

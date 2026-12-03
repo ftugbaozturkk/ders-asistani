@@ -5,6 +5,8 @@ import uuid
 
 import streamlit as st
 
+from src.question_generator import generate_quiz_candidates
+from src.facts import norm
 from src.chunker import chunk_pages
 from src.pdf_loader import extract_pages
 from src.question_generator import generate_questions
@@ -147,6 +149,79 @@ def ozet_olustur(dosya, sohbet_id):
     else:
         messages.append(summary_message)
 
+def pdfden_kisa_cevapli_quiz(dosya, adet):
+    sorular = []
+    gorulen_sorular = set()
+    kullanilan_alintilar = set()
+    sayfalar = []
+
+    tum_sayfalar = pdf_sayfalari(dosya)
+    if len(tum_sayfalar) > 3:
+        son = len(tum_sayfalar) - 1
+        konumlar = (son // 4, son // 2, 3 * son // 4)
+        secilen_sayfalar = [tum_sayfalar[i] for i in konumlar]
+    else:
+        secilen_sayfalar = tum_sayfalar
+
+    for sayfa in secilen_sayfalar:
+        bloklar = sayfa.get("yapi", {}).get("bloklar", [])
+        metin = "\n\n".join(blok["metin"] for blok in bloklar).strip()
+        metin = metin or sayfa["text"].strip()
+        if metin:
+            sayfalar.append((sayfa["page"], metin[:4000]))
+
+    def sayfadan_ekle(sayfa_no, metin):
+        onceki_sayi = len(sorular)
+        adaylar = generate_quiz_candidates(
+            metin,
+            page=sayfa_no,
+            count=5,
+            excluded_quotes=kullanilan_alintilar,
+        )
+
+        for aday in adaylar:
+            soru_anahtari = norm(aday["soru"])
+            alinti_anahtari = norm(aday["kaynak_alinti"])
+            if (
+                soru_anahtari in gorulen_sorular
+                or alinti_anahtari in kullanilan_alintilar
+            ):
+                continue
+
+            gorulen_sorular.add(soru_anahtari)
+            kullanilan_alintilar.add(alinti_anahtari)
+            sorular.append({
+                "soru": aday["soru"],
+                "kisa_cevap": True,
+                "secenekler": [aday["dogru_cevap"]],
+                "dogru_index": 0,
+                "aciklama": "",
+                "sayfa": aday["sayfa"],
+                "kaynak_alinti": aday["kaynak_alinti"],
+            })
+
+            if len(sorular) >= adet:
+                break
+
+        return len(sorular) - onceki_sayi
+
+    ilk_tur_sonuclari = []
+    for sayfa_no, metin in sayfalar:
+        eklenen = sayfadan_ekle(sayfa_no, metin)
+        ilk_tur_sonuclari.append((eklenen, sayfa_no, metin))
+        if len(sorular) >= adet:
+            return sorular
+
+    soru_veren_sayfalar = [
+        sonuc for sonuc in ilk_tur_sonuclari if sonuc[0] > 0
+    ]
+    if soru_veren_sayfalar:
+        _, sayfa_no, metin = min(
+            soru_veren_sayfalar, key=lambda sonuc: sonuc[0]
+        )
+        sayfadan_ekle(sayfa_no, metin)
+
+    return sorular
 
 def sorulari_uret(dosya, adet):
     """Özetteki bilgilerden, daha önce sorulmayan quiz üretir."""
@@ -162,9 +237,11 @@ def sorulari_uret(dosya, adet):
     ilerleme = st.progress(
         0, text="Sorular hazırlanıyor... (birkaç dakika sürebilir)"
     )
+    istatistik = {}
     try:
         sorular = generate_questions(
             sayfalar,
+            stats=istatistik,
             n=adet,
             summary_text=ozet,
             exclude_questions=asked_questions,
@@ -174,6 +251,8 @@ def sorulari_uret(dosya, adet):
         )
     finally:
         ilerleme.empty()
+    if not sorular:
+     st.write(istatistik)
     if sorular:
         history[kimlik] = list(dict.fromkeys(
             asked_questions + [s["soru"] for s in sorular]
@@ -192,11 +271,40 @@ def quiz_temizle():
     st.session_state.pop("quiz", None)
     st.session_state.pop("quiz_ozet_oncesi", None)
 
+KISA_CEVAP_ALTERNATIFLERI = {
+    "gri seviyeli bir görüntünün histogramı": ("histogram",),
+}
+
+
+def _quiz_cevap_dogru(soru, cevap):
+    beklenen = soru["secenekler"][soru["dogru_index"]]
+    if not soru.get("kisa_cevap"):
+      return cevap == beklenen
+    def karsilastirma_metni(metin):
+        metin = norm(metin).strip(" .!?")
+        if metin.endswith(" değişmez"):
+            metin = metin.removesuffix(" değişmez") + " aynı kalır"
+        return metin
+
+    cevap_metni = karsilastirma_metni(cevap)
+    beklenen_metin = karsilastirma_metni(beklenen)
+    if cevap_metni == beklenen_metin:
+        return True
+
+    for tam_ad, kisa_adlar in KISA_CEVAP_ALTERNATIFLERI.items():
+        if beklenen_metin == karsilastirma_metni(tam_ad):
+            return any(
+                cevap_metni == karsilastirma_metni(kisa_ad)
+                for kisa_ad in kisa_adlar
+            )
+
+    return False
 
 def _quiz_kaydet(i):
     """Bir şık seçilince cevabı kaydeder (soru kilitlenir)."""
-    st.session_state.quiz["cevaplar"][i] = st.session_state[f"quiz_secim_{i}"]
-
+    cevap = st.session_state.get(f"quiz_secim_{i}")
+    if cevap and cevap.strip():
+        st.session_state.quiz["cevaplar"][i] = cevap
 
 def quiz_goster():
     quiz = st.session_state.quiz
@@ -224,8 +332,7 @@ def quiz_goster():
     dogru = sum(
         1
         for i, secim in cevaplar.items()
-        if secim == sorular[i]["secenekler"][sorular[i]["dogru_index"]]
-    )
+         if _quiz_cevap_dogru(sorular[i], secim)    )
     st.progress(
         len(cevaplar) / len(sorular),
         text=f"{len(cevaplar)}/{len(sorular)} cevaplandı · {dogru} doğru",
@@ -233,22 +340,51 @@ def quiz_goster():
     if len(cevaplar) == len(sorular):
         st.success(f"🎉 Quiz bitti! Sonuç: {dogru} / {len(sorular)}")
 
+        yanlis_sorular = [
+            soru
+            for i, soru in enumerate(sorular)
+            if not _quiz_cevap_dogru(soru, cevaplar[i])
+        ]
+
+        if yanlis_sorular and st.button("Yanlışları tekrar çöz"):
+            for i in range(len(sorular)):
+                st.session_state.pop(f"quiz_secim_{i}", None)
+
+            quiz["sorular"] = yanlis_sorular
+            quiz["cevaplar"] = {}
+            quiz["istenen"] = len(yanlis_sorular)
+            st.rerun()
+
     for i, s in enumerate(sorular):
         with st.container(border=True):
             st.markdown(f"**{i + 1}. {s['soru']}**")
-            st.radio(
-                "Cevabın",
-                s["secenekler"],
-                index=None,
-                key=f"quiz_secim_{i}",
-                disabled=i in cevaplar,  # cevaplanınca kilitlenir
-                on_change=_quiz_kaydet,
-                args=(i,),
-                label_visibility="collapsed",
-            )
+            if s.get("kisa_cevap"):
+                with st.form(f"quiz_form_{i}"):
+                    st.text_input(
+                        "Kısa cevabın",
+                        key=f"quiz_secim_{i}",
+                        disabled=i in cevaplar,
+                    )
+                    st.form_submit_button(
+                        "Cevabı gönder",
+                        on_click=_quiz_kaydet,
+                        args=(i,),
+                        disabled=i in cevaplar,
+                    )
+            else:
+                st.radio(
+                    "Cevabın",
+                    s["secenekler"],
+                    index=None,
+                    key=f"quiz_secim_{i}",
+                    disabled=i in cevaplar,
+                    on_change=_quiz_kaydet,
+                    args=(i,),
+                    label_visibility="collapsed",
+                )
             if i in cevaplar:
                 dogru_secenek = s["secenekler"][s["dogru_index"]]
-                if cevaplar[i] == dogru_secenek:
+                if _quiz_cevap_dogru(s, cevaplar[i]):
                     st.success("✅ Doğru!")
                 else:
                     st.error(
@@ -374,12 +510,10 @@ with st.sidebar:
     if st.button("✅ Soru Oluştur", use_container_width=True):
         if not dosyalar:
             st.warning("Önce bir PDF yükle.")
-        elif pdf_kimligi(dosyalar[secilen_pdf]) not in st.session_state.get("pdf_ozet_cache", {}):
-            st.warning("Önce 'PDF Özeti' düğmesiyle özeti oluşturup görüntüle.")
         else:
             secilen = dosyalar[secilen_pdf]
             try:
-                sorular = sorulari_uret(secilen, soru_sayisi)
+                sorular = pdfden_kisa_cevapli_quiz(secilen, soru_sayisi)
             except Exception as hata:
                 st.error(f"Soru üretme hatası: {hata}")
             else:
