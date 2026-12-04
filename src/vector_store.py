@@ -76,6 +76,7 @@ def search(
             {
                 "id": result["ids"][0][i],
                 "page": result["metadatas"][0][i]["page"],
+                "source_id": result["metadatas"][0][i].get("source_id"),
                 "text": result["documents"][0][i],
                 "distance": result["distances"][0][i],  # küçük = daha yakın
             }
