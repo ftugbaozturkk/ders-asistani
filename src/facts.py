@@ -328,7 +328,7 @@ def build_facts(pages: list[dict]) -> list[dict]:
     return facts
 
 
-PREDICATE_RE = re.compile(r"\b\w*(?<!m[ıiuü]ş)(?:d[ıiuü]r|t[ıiuü]r)\b|\bdenir\b|\badlandırılır\b|\btanımlanır\b")
+PREDICATE_RE = re.compile(r"\b\w*(?<!m[ıiuü]ş)(?:d[ıiuü]r|t[ıiuü]r)\b|\bdenir\b|\badlandırılır\b|\btanımlanır\b|\bgösterir\b|\bbelirtir\b|\btemsil eder\b")
 LEAD_RE = re.compile(r"^(?P<s>[A-ZÇĞİÖŞÜ][^,:;.]{3,40}?)\s*[,:]\s+(?P<rest>.+)$")
 
 
@@ -353,10 +353,26 @@ def build_definition_facts(pages: list[dict]) -> list[dict]:
                 if not PREDICATE_RE.search(sent) or DIGIT_RE.search(sent):
                     continue
                 m = LEAD_RE.match(sent)
-                if not m or len(m["s"].split()) > 4 or norm(m["s"]) in STOP \
-                        or "'" in m["s"] or "’" in m["s"] or len(m["rest"]) < 25:
+                if not m:
                     continue
+
                 subject = m["s"].strip()
+                rest = m["rest"].strip()
+
+                if (
+                    len(subject.split()) > 6
+                    or norm(subject) in STOP
+                    or "'" in subject
+                    or "’" in subject
+                    or len(rest) < 25
+                ):
+                    continue
+
+                # Paralel açıklamalarda virgülden önceki parçayı terim sayma.
+                if norm(subject).startswith("yatay eksen ") and norm(rest).startswith(
+                    "dikey eksen "
+                ):
+                    continue
                 score = 2.5 + min(1.5, 0.3 * max(0, corpus.count(norm(subject)[:6]) - 1))
                 facts.append({
                     "kind": "tanim", "page": p["page"], "puan": score, "cevap": subject,
