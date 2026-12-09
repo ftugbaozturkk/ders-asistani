@@ -196,13 +196,16 @@ def pdfden_kisa_cevapli_quiz(dosyalar, adet, rapor=None):
     if len(dosyalar) == 1:
         sayfalar.sort(key=lambda sayfa: sayfa[1])
 
-    def sayfadan_ekle(pdf_adi, sayfa_no, metin, limit=None):
+    def sayfadan_ekle(pdf_adi, sayfa_no, metin, limit=None, yedek_aday=0):
         onceki_sayi = len(sorular)
+        eklenecek = adet - onceki_sayi
+        if limit is not None:
+            eklenecek = min(eklenecek, limit)
         istatistik = {"pdf_adi": pdf_adi, "sayfa": sayfa_no}
         adaylar = generate_quiz_candidates(
             metin,
             page=sayfa_no,
-            count=min(5, adet - len(sorular), limit if limit is not None else adet),
+            count=min(5, eklenecek + yedek_aday),
             excluded_quotes=kullanilan_alintilar,
             stats=istatistik,
         )
@@ -210,10 +213,12 @@ def pdfden_kisa_cevapli_quiz(dosyalar, adet, rapor=None):
         for aday in adaylar:
             soru_anahtari = norm(aday["soru"])
             alinti_anahtari = norm(aday["kaynak_alinti"])
-            if (
-                soru_anahtari in gorulen_sorular
-                or alinti_anahtari in kullanilan_alintilar
-            ):
+            if soru_anahtari in gorulen_sorular or alinti_anahtari in kullanilan_alintilar:
+                neden = (
+                    "Aynı soru daha önce eklendi" if soru_anahtari in gorulen_sorular
+                    else "Kaynak cümle daha önce kullanıldı"
+                )
+                istatistik["elenen_adaylar"].append(("Quiz seçimi", neden, aday["soru"]))
                 continue
 
             gorulen_sorular.add(soru_anahtari)
@@ -229,7 +234,7 @@ def pdfden_kisa_cevapli_quiz(dosyalar, adet, rapor=None):
                 "kaynak_alinti": aday["kaynak_alinti"],
             })
 
-            if len(sorular) >= adet or (limit is not None and len(sorular) - onceki_sayi >= limit):
+            if len(sorular) - onceki_sayi >= eklenecek:
                 break
 
         eklenen = len(sorular) - onceki_sayi
@@ -247,28 +252,34 @@ def pdfden_kisa_cevapli_quiz(dosyalar, adet, rapor=None):
         if len(sorular) >= adet:
             return sorular
 
-    if uygun_sayfalar:
-        en_iyi_sayfa = None
-        en_fazla_yeni_cumle = 0
-        for pdf_adi, sayfa_no, metin in uygun_sayfalar.values():
-            yeni_cumleler = {
+    ek_sayfa_denendi = False
+    # Try up to two fresh pages when the initial pages leave a shortfall.
+    for _ in range(2):
+        yeni_cumle_sayilari = {
+            konum: len({
                 norm(cumle) for cumle in extract_quiz_sentences(metin)
-            } - kullanilan_alintilar
-            if len(yeni_cumleler) > en_fazla_yeni_cumle:
-                en_iyi_sayfa = (pdf_adi, sayfa_no, metin)
-                en_fazla_yeni_cumle = len(yeni_cumleler)
-        if en_iyi_sayfa is not None:
-            sayfadan_ekle(*en_iyi_sayfa)
+            } - kullanilan_alintilar)
+            for konum, (_, _, metin) in uygun_sayfalar.items()
+        }
+        en_iyi_konum = max(yeni_cumle_sayilari, key=yeni_cumle_sayilari.get, default=None)
+        if en_iyi_konum is None or not yeni_cumle_sayilari[en_iyi_konum]:
+            break
+        sayfadan_ekle(*uygun_sayfalar.pop(en_iyi_konum), yedek_aday=2)
+        ek_sayfa_denendi = True
+        if len(sorular) >= adet:
             return sorular
+    if ek_sayfa_denendi:
+        return sorular
 
-    soru_veren_sayfalar = [
-        sonuc for sonuc in ilk_tur_sonuclari if sonuc[0] > 0
-    ]
-    if soru_veren_sayfalar:
-        _, pdf_adi, sayfa_no, metin = min(
-            soru_veren_sayfalar, key=lambda sonuc: sonuc[0]
-        )
-        sayfadan_ekle(pdf_adi, sayfa_no, metin)
+    tekrar_sayisi = 0
+    for eklenen, pdf_adi, sayfa_no, metin in sorted(ilk_tur_sonuclari, key=lambda sonuc: sonuc[0]):
+        yeni_cumleler = {norm(cumle) for cumle in extract_quiz_sentences(metin)} - kullanilan_alintilar
+        if not yeni_cumleler:
+            continue
+        sayfadan_ekle(pdf_adi, sayfa_no, metin, yedek_aday=2)
+        tekrar_sayisi += 1
+        if len(sorular) >= adet or tekrar_sayisi == 2:
+            break
 
     return sorular
 
@@ -612,7 +623,15 @@ with st.sidebar:
                     f"Kalite kontrolünü geçen: {satir['kabul']} | "
                     f"Quize eklenen: {satir['quize_eklenen']}"
                 )
-                for soru in satir["kalite_elenen"]:
+                if satir.get("kullanilmis_cumle"):
+                    st.text(f"Daha önce kullanılan kaynak cümle: {satir['kullanilmis_cumle']}")
+                if "uygun_bosluk" in satir:
+                    st.text(f"Ön kontrolden geçen boşluk: {satir['uygun_bosluk']}")
+                if "modele_sunulan_bosluk" in satir:
+                    st.text(f"Modele sunulan boşluk: {satir['modele_sunulan_bosluk']}")
+                for asama, neden, aday in satir.get("elenen_adaylar", []):
+                    st.text(f"{asama} · {neden}" + (f" — {aday}" if aday else ""))
+                for soru in satir.get("kalite_elenen", []):
                     st.text(f"Kalite kontrolünden geçmedi: {soru}")
 
 
